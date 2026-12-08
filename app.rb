@@ -7,6 +7,11 @@ require 'net/https'
 require 'httparty'
 
 class NonceNotMatching < StandardError ; end
+class IssuerNotTrusted < StandardError ; end
+
+# The Promise instance this app signs in with. Staging sets
+# PROMISE_ORIGIN=https://beta.promiseauthentication.org.
+PROMISE_ORIGIN = ENV.fetch('PROMISE_ORIGIN', 'https://promiseauthentication.org')
 
 get '/' do
   render_go_on
@@ -17,7 +22,7 @@ def render_go_on(error = nil)
 
   erb :go_on, locals: {
     error: error,
-    href: "https://promiseauthentication.org/a/ruby.promiseauthentication.org?nonce=#{ cookies[:nonce] }" 
+    href: "#{PROMISE_ORIGIN}/a/#{request.host}?nonce=#{ cookies[:nonce] }"
   }
 end
 
@@ -27,20 +32,20 @@ get '/authenticate' do
   begin
     string = params[:id_token]
     payload = JSON::JWT.decode(string , :skip_verification)
-    jwks_url = "#{payload['iss']}/.well-known/jwks.json"
+    # Only trust keys from the Promise instance we sent the user to. Taking
+    # the key URL from the unverified token would let anyone sign their own.
+    raise IssuerNotTrusted, "Token issued by #{payload['iss']}, expected #{PROMISE_ORIGIN}" if payload['iss'] != PROMISE_ORIGIN
+    jwks_url = "#{PROMISE_ORIGIN}/.well-known/jwks.json"
     jwks = JSON.parse(HTTParty.get(jwks_url).body)
 
-    decoded_token = nil
-    jwks["keys"].each do |jwk|
-      break if decoded_token
-      key = JSON::JWK.new(jwk).to_key
-      begin
-        decoded_token = JSON::JWT.decode string, key
-      rescue => e
-        error = e
-      end
-    end
-
+    # The JWKS holds the current and the previous key; the token only needs
+    # to verify against one of them.
+    decoded_token = jwks["keys"].lazy.map do |jwk|
+      JSON::JWT.decode string, JSON::JWK.new(jwk).to_key
+    rescue JSON::JWT::Exception
+      nil
+    end.find(&:itself)
+    error ||= StandardError.new('No key in the JWKS verified the token') unless decoded_token
     user_id = [payload['iss'], payload['sub']].join('|')
 
     nonce = payload['nonce']
